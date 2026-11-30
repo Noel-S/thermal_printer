@@ -48,6 +48,14 @@ class ThermalprinterPlugin: FlutterPlugin, MethodCallHandler, StreamHandler, Cor
     private lateinit var job: Job
   private val serialUUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805f9b34fb")
 
+  companion object {
+      /** ESC/POS is written in chunks this size, pausing between them, so small printer buffers don't overflow. */
+      private const val ESCPOS_CHUNK_SIZE = 512
+      private const val ESCPOS_CHUNK_PAUSE_MS = 5L
+      /** Wait after the printer confirms it has every byte, before closing the socket. */
+      private const val ESCPOS_CLOSE_GRACE_MS = 300L
+  }
+
   private lateinit var channel : MethodChannel
   private lateinit var eventChannel: EventChannel
   private lateinit var bluetoothManager: BluetoothManager
@@ -161,33 +169,32 @@ class ThermalprinterPlugin: FlutterPlugin, MethodCallHandler, StreamHandler, Cor
             Log.d("BT_PRINT", "t=${System.currentTimeMillis() - t0} connected")
 
             val os = socket.outputStream
+            val kb = (data.size / 1024.0)
+            val isTspl = protocol.lowercase() == "tspl"
 
             Log.d("BT_PRINT", "t=${System.currentTimeMillis() - t0} writing start")
-            when (protocol.lowercase()) {
-                "tspl" -> {
-                    writeInChunks(os, data, 512)
-                }
-                else -> {
-                    val initCommand = byteArrayOf(0x1B, 0x40)
-                    socket.outputStream.apply {
-                        write(initCommand)
-                        write(data)
-                        flush()
-                    }
-                    // val initCommand = byteArrayOf(0x1B, 0x40)
-                    // writeInChunks(os, initCommand, 512)
-                    // writeInChunks(os, data, 512)
-                }
+            if (isTspl) {
+                writeInChunks(os, data, 512)
+            } else {
+                // One big write overflows printers with small buffers and no flow control: bytes get dropped
+                // mid-image and the rest of the image prints as garbage text.
+                writeInChunks(os, byteArrayOf(0x1B, 0x40) + data, ESCPOS_CHUNK_SIZE, ESCPOS_CHUNK_PAUSE_MS)
             }
             Log.d("BT_PRINT", "t=${System.currentTimeMillis() - t0} writing done")
 
             try { os.flush() } catch (_: Exception) {}
             Log.d("BT_PRINT", "t=${System.currentTimeMillis() - t0} flush() done")
 
-            val kb = (data.size / 1024.0)
-            val waitMs = (kb * 10).toLong().coerceIn(300, 2500)
-            Log.d("BT_PRINT", "t=${System.currentTimeMillis() - t0} sleeping waitMs=$waitMs (kb=%.2f)".format(kb))
-            try { Thread.sleep(waitMs) } catch (_: Exception) {}
+            // write() returning doesn't mean the printer has the bytes: closing the socket while they're still
+            // queued drops the end of the job (no cut, last lines missing), and the next job is then read as the
+            // rest of the unfinished image (garbage text before it).
+            if (isTspl) {
+                val waitMs = (kb * 10).toLong().coerceIn(300, 2500)
+                Log.d("BT_PRINT", "t=${System.currentTimeMillis() - t0} sleeping waitMs=$waitMs (kb=%.2f)".format(kb))
+                try { Thread.sleep(waitMs) } catch (_: Exception) {}
+            } else {
+                waitForEscPosDrain(socket, kb, t0)
+            }
 
             Log.d("BT_PRINT", "t=${System.currentTimeMillis() - t0} closing socket")
             try { socket.close() } catch (_: Exception) {}
@@ -200,10 +207,55 @@ class ThermalprinterPlugin: FlutterPlugin, MethodCallHandler, StreamHandler, Cor
         }
     }
 
+    /**
+     * Waits until the printer has received everything written to [socket], so closing it doesn't drop the end of the job.
+     *
+     * Sends DLE EOT 1 (real-time status). The printer answers it when it arrives, and RFCOMM delivers in order, so
+     * the answer means every byte before it is in the printer. Printers that don't answer (one-way modules or no
+     * status support) get a wait sized to the job instead: slow printers take ~40 ms per KB of raster.
+     */
+    private fun waitForEscPosDrain(socket: BluetoothSocket, kb: Double, t0: Long) {
+        val fallbackMs = (kb * 40).toLong().coerceIn(1500, 10000)
+        val answered = try {
+            val input = socket.inputStream
+            // Discard anything the printer sent earlier so an old byte isn't taken as the answer
+            while (input.available() > 0) input.read(ByteArray(input.available()))
+
+            socket.outputStream.apply {
+                write(byteArrayOf(0x10, 0x04, 0x01))
+                flush()
+            }
+            val deadline = System.currentTimeMillis() + fallbackMs
+            var got = false
+            while (!got && System.currentTimeMillis() < deadline) {
+                if (input.available() > 0) {
+                    input.read(ByteArray(input.available()))
+                    got = true
+                } else {
+                    Thread.sleep(20)
+                }
+            }
+            got
+        } catch (e: Exception) {
+            Log.d("BT_PRINT", "status query failed: ${e.message}")
+            false
+        }
+
+        if (answered) {
+            Log.d("BT_PRINT", "t=${System.currentTimeMillis() - t0} printer answered status, all bytes received")
+            // Small grace so the printer isn't mid-command when the link drops
+            try { Thread.sleep(ESCPOS_CLOSE_GRACE_MS) } catch (_: Exception) {}
+        } else {
+            // The loop above already waited up to fallbackMs (unless reading threw right away)
+            Log.d("BT_PRINT", "t=${System.currentTimeMillis() - t0} no status answer, waited up to ${fallbackMs}ms (kb=%.2f)".format(kb))
+        }
+    }
+
     private fun writeInChunks(
         os: java.io.OutputStream,
         data: ByteArray,
-        chunkSize: Int = 512
+        chunkSize: Int = 512,
+        pauseMs: Long = 2
     ) {
         val total = data.size
         var offset = 0
@@ -223,7 +275,7 @@ class ThermalprinterPlugin: FlutterPlugin, MethodCallHandler, StreamHandler, Cor
                 lastLogOffset = offset
             }
 
-            try { Thread.sleep(2) } catch (_: Exception) {}
+            try { Thread.sleep(pauseMs) } catch (_: Exception) {}
         }
 
         os.flush()
