@@ -160,7 +160,7 @@ public class ThermalprinterPlugin: NSObject, FlutterPlugin, FlutterStreamHandler
             self.finish(job, success: false)
         }
         job.timeout = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + 15.0 + Double(job.data.count) / 1000.0, execute: timeout)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15.0 + Double(job.data.count) / 1000.0 + Double(job.data.count) / 4096.0, execute: timeout)
 
         guard let central = centralManager else {
             finish(job, success: false)
@@ -197,8 +197,9 @@ public class ThermalprinterPlugin: NSObject, FlutterPlugin, FlutterStreamHandler
     private func writeNext(_ job: PrintJob) {
         guard let peripheral = job.peripheral, let characteristic = job.characteristic else { return }
         guard job.offset < job.data.count else {
-            // give the printer time to drain its buffer before disconnecting
-            let delay = job.writeType == .withResponse ? 0.5 : 1.5
+            // Written doesn't mean printed: slow printers take bytes in at ~8 KB/s, and disconnecting earlier drops
+            // the end of the job (no cut) and leaves the printer mid-image, so the next job prints as garbage.
+            let delay = max(1.5, Double(job.data.count) / 4096.0 + 1.0)
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak job] in
                 guard let self = self, let job = job else { return }
                 self.finish(job, success: true)
@@ -304,7 +305,13 @@ public class ThermalprinterPlugin: NSObject, FlutterPlugin, FlutterStreamHandler
                 self._isEnabled(result: result)
             case "printBluetooth":
                 if let data = args?["bytes"] as? FlutterStandardTypedData, let identifier = args?["identifier"] as? String {
-                    self._printBluetooth(identifier: identifier, data: [UInt8](data.data), result: result)
+                    var bytes = [UInt8](data.data)
+                    if (args?["protocol"] as? String ?? "escpos").lowercased() != "tspl" {
+                        // A printer that lost a connection mid-image still waits for the rest of that image band: the
+                        // NULs complete it (blank) and ESC @ resets it. Outside an image, ESC/POS ignores NUL.
+                        bytes = [UInt8](repeating: 0, count: 2048) + [0x1B, 0x40] + bytes
+                    }
+                    self._printBluetooth(identifier: identifier, data: bytes, result: result)
                 } else {
                     result(false)
                 }

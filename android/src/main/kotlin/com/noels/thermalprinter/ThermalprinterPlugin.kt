@@ -11,6 +11,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.CountDownTimer
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.engine.plugins.FlutterPlugin
@@ -29,6 +31,10 @@ import kotlinx.coroutines.withContext
 import java.io.InputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.CoroutineContext
 
 /** ThermalprinterPlugin */
@@ -49,11 +55,18 @@ class ThermalprinterPlugin: FlutterPlugin, MethodCallHandler, StreamHandler, Cor
   private val serialUUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805f9b34fb")
 
   companion object {
-      /** ESC/POS is written in chunks this size, pausing between them, so small printer buffers don't overflow. */
-      private const val ESCPOS_CHUNK_SIZE = 512
+      /** Data is written in chunks this size, pausing between them, so small printer buffers don't overflow. */
+      private const val CHUNK_SIZE = 512
       private const val ESCPOS_CHUNK_PAUSE_MS = 5L
-      /** Wait after the printer confirms it has every byte, before closing the socket. */
-      private const val ESCPOS_CLOSE_GRACE_MS = 300L
+      /** Enough NULs to finish the widest ESC * image band a printer could be left waiting on. */
+      private const val ESCPOS_RESYNC_NULS = 2048
+      /**
+       * Slowest rate a Bluetooth printer was measured to take bytes in (a one-way 80 mm printer took ~8 KB/s), halved.
+       * Used to keep the connection open until the printer should have everything, since most printers can't say so.
+       */
+      private const val ASSUMED_BYTES_PER_SECOND = 4096L
+      private const val IDLE_CLOSE_MS = 8000L
+      private const val CLOSE_MARGIN_MS = 2000L
   }
 
   private lateinit var channel : MethodChannel
@@ -85,9 +98,7 @@ class ThermalprinterPlugin: FlutterPlugin, MethodCallHandler, StreamHandler, Cor
             val bytes = call.argument<ByteArray>("bytes")
             val protocol = call.argument<String>("protocol") ?: "escpos"
             if (bytes != null) {
-                Thread {
-                    printBluetooth(addr, bytes, protocol, result)
-                }.start()
+                printBluetooth(addr, bytes, protocol, result)
             } else {
                 result.success(false)
             }
@@ -108,6 +119,8 @@ class ThermalprinterPlugin: FlutterPlugin, MethodCallHandler, StreamHandler, Cor
 
   override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
       job.cancel()
+      bluetoothLinks.values.forEach { link -> link.executor.execute { closeBluetoothLink(link) }; link.executor.shutdown() }
+      bluetoothLinks.clear()
       channel.setMethodCallHandler(null)
       eventChannel.setStreamHandler(null)
   }
@@ -132,123 +145,94 @@ class ThermalprinterPlugin: FlutterPlugin, MethodCallHandler, StreamHandler, Cor
         }
     }
 
-    private fun printBluetooth(
-        address: String,
-        data: ByteArray,
-        protocol: String,
-        result: Result
-    ) = launch(Dispatchers.IO) {
+    /**
+     * Open connection to one Bluetooth printer. Jobs for it run one at a time on [executor], reusing [socket].
+     *
+     * The socket stays open after a job: write() returns as soon as Android has buffered the bytes (it buffers
+     * hundreds of KB), and slow printers take several seconds to receive them, so closing right away dropped the
+     * end of the job (no cut, last lines missing) and left the printer mid-image, eating the next job as image data.
+     */
+    private class BluetoothLink {
+        val executor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
+        var socket: BluetoothSocket? = null
+        /** When the printer should have received everything written so far. */
+        var drainedAt = 0L
+        var closeTask: ScheduledFuture<*>? = null
+    }
 
-        val adapter = bluetoothManager.adapter ?: run {
-            withContext(Dispatchers.Main) { result.success(false) }
-            return@launch
-        }
+    private val bluetoothLinks = ConcurrentHashMap<String, BluetoothLink>()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
-        // ---- LOGS: payload + tail preview (verifica que venga PRINT) ----
-        Log.d("BT_PRINT", "addr=$address protocol=$protocol bytes=${data.size}")
-        run {
-            val tailLen = minOf(160, data.size)
-            val tail = data.copyOfRange(data.size - tailLen, data.size)
-            val tailAscii = String(tail, Charsets.US_ASCII)
-                .replace("\r", "\\r")
-                .replace("\n", "\\n")
-            Log.d("BT_PRINT", "tailAscii=$tailAscii")
-        }
-
-        val t0 = System.currentTimeMillis()
-
-        try {
-            val device: BluetoothDevice = adapter.getRemoteDevice(address)
-            val socket =
-                try { device.createInsecureRfcommSocketToServiceRecord(serialUUID) }
-                catch (_: Exception) { device.createRfcommSocketToServiceRecord(serialUUID) }
-
-            Log.d("BT_PRINT", "t=0 connect start")
-            adapter.cancelDiscovery()
-            socket.connect()
-            Log.d("BT_PRINT", "t=${System.currentTimeMillis() - t0} connected")
-
-            val os = socket.outputStream
-            val kb = (data.size / 1024.0)
-            val isTspl = protocol.lowercase() == "tspl"
-
-            Log.d("BT_PRINT", "t=${System.currentTimeMillis() - t0} writing start")
-            if (isTspl) {
-                writeInChunks(os, data, 512)
-            } else {
-                // One big write overflows printers with small buffers and no flow control: bytes get dropped
-                // mid-image and the rest of the image prints as garbage text.
-                writeInChunks(os, byteArrayOf(0x1B, 0x40) + data, ESCPOS_CHUNK_SIZE, ESCPOS_CHUNK_PAUSE_MS)
-            }
-            Log.d("BT_PRINT", "t=${System.currentTimeMillis() - t0} writing done")
-
-            try { os.flush() } catch (_: Exception) {}
-            Log.d("BT_PRINT", "t=${System.currentTimeMillis() - t0} flush() done")
-
-            // write() returning doesn't mean the printer has the bytes: closing the socket while they're still
-            // queued drops the end of the job (no cut, last lines missing), and the next job is then read as the
-            // rest of the unfinished image (garbage text before it).
-            if (isTspl) {
-                val waitMs = (kb * 10).toLong().coerceIn(300, 2500)
-                Log.d("BT_PRINT", "t=${System.currentTimeMillis() - t0} sleeping waitMs=$waitMs (kb=%.2f)".format(kb))
-                try { Thread.sleep(waitMs) } catch (_: Exception) {}
-            } else {
-                waitForEscPosDrain(socket, kb, t0)
-            }
-
-            Log.d("BT_PRINT", "t=${System.currentTimeMillis() - t0} closing socket")
-            try { socket.close() } catch (_: Exception) {}
-            Log.d("BT_PRINT", "t=${System.currentTimeMillis() - t0} done")
-
-            withContext(Dispatchers.Main) { result.success(true) }
-        } catch (e: Exception) {
-            Log.e("BLUETOOTH_PRINTER", "Print failed: ${e.message}", e)
-            withContext(Dispatchers.Main) { result.success(false) }
+    private fun printBluetooth(address: String, data: ByteArray, protocol: String, result: Result) {
+        val link = bluetoothLinks.getOrPut(address) { BluetoothLink() }
+        link.executor.execute {
+            val sent = runBluetoothJob(address, link, data, protocol.lowercase() == "tspl")
+            mainHandler.post { result.success(sent) }
         }
     }
 
-    /**
-     * Waits until the printer has received everything written to [socket], so closing it doesn't drop the end of the job.
-     *
-     * Sends DLE EOT 1 (real-time status). The printer answers it when it arrives, and RFCOMM delivers in order, so
-     * the answer means every byte before it is in the printer. Printers that don't answer (one-way modules or no
-     * status support) get a wait sized to the job instead: slow printers take ~40 ms per KB of raster.
-     */
-    private fun waitForEscPosDrain(socket: BluetoothSocket, kb: Double, t0: Long) {
-        val fallbackMs = (kb * 40).toLong().coerceIn(1500, 10000)
-        val answered = try {
-            val input = socket.inputStream
-            // Discard anything the printer sent earlier so an old byte isn't taken as the answer
-            while (input.available() > 0) input.read(ByteArray(input.available()))
+    /** Runs on [link]'s executor. Returns whether [data] was handed to the connection. */
+    private fun runBluetoothJob(address: String, link: BluetoothLink, data: ByteArray, isTspl: Boolean): Boolean {
+        val t0 = System.currentTimeMillis()
+        Log.d("BT_PRINT", "addr=$address tspl=$isTspl bytes=${data.size}")
+        link.closeTask?.cancel(false)
 
-            socket.outputStream.apply {
-                write(byteArrayOf(0x10, 0x04, 0x01))
-                flush()
-            }
-            val deadline = System.currentTimeMillis() + fallbackMs
-            var got = false
-            while (!got && System.currentTimeMillis() < deadline) {
-                if (input.available() > 0) {
-                    input.read(ByteArray(input.available()))
-                    got = true
-                } else {
-                    Thread.sleep(20)
+        // A stale socket (printer turned off, out of range) fails on write: reconnect once and resend.
+        for (attempt in 1..2) {
+            try {
+                val reused = link.socket?.isConnected == true
+                val socket = if (reused) link.socket!! else connectBluetoothLink(address, link)
+                Log.d("BT_PRINT", "t=${System.currentTimeMillis() - t0} ${if (reused) "reusing connection" else "connected"}")
+
+                val payload = when {
+                    isTspl -> data
+                    // A printer that lost a connection mid-image still waits for the rest of that image band: the NULs
+                    // complete it (blank) and ESC @ resets it. Outside an image, ESC/POS ignores NUL.
+                    !reused -> ByteArray(ESCPOS_RESYNC_NULS) + byteArrayOf(0x1B, 0x40) + data
+                    else -> byteArrayOf(0x1B, 0x40) + data
                 }
-            }
-            got
-        } catch (e: Exception) {
-            Log.d("BT_PRINT", "status query failed: ${e.message}")
-            false
-        }
+                writeInChunks(socket.outputStream, payload, CHUNK_SIZE, if (isTspl) 2L else ESCPOS_CHUNK_PAUSE_MS)
+                Log.d("BT_PRINT", "t=${System.currentTimeMillis() - t0} queued ${payload.size} B")
 
-        if (answered) {
-            Log.d("BT_PRINT", "t=${System.currentTimeMillis() - t0} printer answered status, all bytes received")
-            // Small grace so the printer isn't mid-command when the link drops
-            try { Thread.sleep(ESCPOS_CLOSE_GRACE_MS) } catch (_: Exception) {}
-        } else {
-            // The loop above already waited up to fallbackMs (unless reading threw right away)
-            Log.d("BT_PRINT", "t=${System.currentTimeMillis() - t0} no status answer, waited up to ${fallbackMs}ms (kb=%.2f)".format(kb))
+                val now = System.currentTimeMillis()
+                link.drainedAt = maxOf(now, link.drainedAt) + payload.size * 1000L / ASSUMED_BYTES_PER_SECOND
+                scheduleBluetoothClose(address, link)
+                return true
+            } catch (e: Exception) {
+                Log.e("BT_PRINT", "attempt $attempt failed: ${e.message}")
+                closeBluetoothLink(link)
+            }
         }
+        return false
+    }
+
+    private fun connectBluetoothLink(address: String, link: BluetoothLink): BluetoothSocket {
+        val adapter = bluetoothManager.adapter ?: throw IllegalStateException("Bluetooth not supported")
+        val device: BluetoothDevice = adapter.getRemoteDevice(address)
+        val socket = try { device.createInsecureRfcommSocketToServiceRecord(serialUUID) }
+            catch (_: Exception) { device.createRfcommSocketToServiceRecord(serialUUID) }
+        // A running discovery slows connecting down, but cancelling needs BLUETOOTH_SCAN, which printing doesn't
+        try { adapter.cancelDiscovery() } catch (_: SecurityException) {}
+        socket.connect()
+        link.socket = socket
+        link.drainedAt = 0L
+        return socket
+    }
+
+    /** Closes [link]'s socket once it has been idle long enough for the printer to have received everything. */
+    private fun scheduleBluetoothClose(address: String, link: BluetoothLink) {
+        val now = System.currentTimeMillis()
+        val delayMs = maxOf(IDLE_CLOSE_MS, link.drainedAt - now + CLOSE_MARGIN_MS)
+        Log.d("BT_PRINT", "closing $address in ${delayMs}ms unless another job arrives")
+        link.closeTask = link.executor.schedule({
+            Log.d("BT_PRINT", "closing idle connection to $address")
+            closeBluetoothLink(link)
+        }, delayMs, TimeUnit.MILLISECONDS)
+    }
+
+    private fun closeBluetoothLink(link: BluetoothLink) {
+        try { link.socket?.close() } catch (_: Exception) {}
+        link.socket = null
     }
 
     private fun writeInChunks(
